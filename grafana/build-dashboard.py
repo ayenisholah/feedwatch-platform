@@ -75,6 +75,13 @@ OPEN_INCIDENTS = """from(bucket: "feedwatch")
   |> group(columns: ["_value"]) |> sort(columns: ["_time"]) |> last()
   |> group() |> filter(fn: (r) => r.event == "open") |> count()"""
 
+DEPLOY_EVENTS = """from(bucket: "feedwatch")
+  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+  |> filter(fn: (r) => r._measurement == "deployment" and r._field == "tag")
+  |> group() |> sort(columns: ["_time"], desc: true)
+  |> keep(columns: ["_time", "event", "_value"])
+  |> rename(columns: {_value: "tag"})"""
+
 
 def panel(pid, title, kind, query, grid, **extra):
     p = {
@@ -120,6 +127,7 @@ panels = [
     series(9, "RPC failed requests by provider", RPC_ERRORS, (0, 22, 12, 8), "percent"),
     series(10, "Poll cycle duration", cycle("duration_ms"), (12, 22, 12, 8), "ms"),
     panel(11, "Incidents (30 days)", "table", INCIDENTS, (0, 30, 24, 9)),
+    panel(12, "Deployment events", "table", DEPLOY_EVENTS, (0, 39, 24, 7)),
 ]
 
 dashboard = {
