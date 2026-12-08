@@ -5,8 +5,6 @@
 # BUILD=ecr (the target): images come from ECR and the site from S3, both published by CodeBuild.
 # BUILD=host (the default until the CodeBuild quota is raised, ADR 0007): this arm64 host builds the
 # images and the static site itself from the public repos at main.
-#
-# ROLLBACK_TAG (set by the SSM document Tag parameter): skip the build and start this image tag.
 set -euo pipefail
 export AWS_REGION=eu-north-1 AWS_DEFAULT_REGION=eu-north-1
 APP=/opt/feedwatch
@@ -40,6 +38,7 @@ umask 022
 
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 export REGISTRY="$ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com"
+export TAG="${TAG:-latest}"
 export SITE_ADDRESS="$(param /feedwatch/site/address 2>/dev/null || echo :80)"
 
 BUILD="${BUILD:-$(param /feedwatch/build/mode 2>/dev/null || echo host)}"
@@ -49,40 +48,13 @@ checkout() {
   local repo=$1 dir="$APP/src/$1"
   if [ -d "$dir/.git" ]; then git -C "$dir" pull --ff-only --quiet; else git clone --quiet --depth 1 "https://github.com/ayenisholah/$repo" "$dir"; fi
 }
-short_sha() { git -C "$1" rev-parse --short=7 HEAD; }
 
-# Release tag (ADR 0009). Rollback mode: ROLLBACK_TAG comes from the SSM document Tag parameter.
-# Host builds: platform, poller and API commits joined, so a merge to any repo that feeds an image
-# or the compose file gets a new tag. The platform commit alone would stay the same when only
-# feedwatch-api or feedwatch-poller changes, and the rebuild would overwrite the previous release.
-if [ -n "${ROLLBACK_TAG:-}" ]; then
-  TAG="$ROLLBACK_TAG"
-  ROLLBACK=1
-elif [ "$BUILD" = "host" ]; then
-  for repo in feedwatch-poller feedwatch-api feedwatch-web; do checkout "$repo"; done
-  TAG="$(short_sha "$APP/platform")-$(short_sha "$APP/src/feedwatch-poller")-$(short_sha "$APP/src/feedwatch-api")"
-  ROLLBACK=
-else
-  # TODO: BUILD=ecr: CodeBuild publishes :latest only, so there is no earlier tag to roll back to.
-  TAG="${TAG:-latest}"
-  ROLLBACK=
-fi
-export TAG
-
-if [ -n "$ROLLBACK" ]; then
-  # Refuse before touching anything if the release to roll back to is no longer on disk.
-  for name in feedwatch-api feedwatch-poller; do
-    if ! docker image inspect "$REGISTRY/$name:$TAG" >/dev/null 2>&1; then
-      echo "rollback: image $name:$TAG is not on this host" >&2
-      exit 1
-    fi
+if [ "$BUILD" = "host" ]; then
+  for repo in feedwatch-poller feedwatch-api; do
+    checkout "$repo"
+    docker build --quiet -t "$REGISTRY/$repo:$TAG" "$APP/src/$repo" >/dev/null
   done
-  # TODO: the static site is not versioned, so a rollback keeps the newest feedwatch-web build.
-elif [ "$BUILD" = "host" ]; then
-  # COMMIT_SHA goes into the API binary (/api/health "commit") and the image's revision label.
-  docker build --quiet --build-arg "COMMIT_SHA=$(short_sha "$APP/src/feedwatch-api")" \
-    -t "$REGISTRY/feedwatch-api:$TAG" "$APP/src/feedwatch-api" >/dev/null
-  docker build --quiet -t "$REGISTRY/feedwatch-poller:$TAG" "$APP/src/feedwatch-poller" >/dev/null
+  checkout feedwatch-web
   docker run --rm -v "$APP/src/feedwatch-web:/app" -w /app node:24-alpine \
     sh -c "npm ci --no-audit --no-fund --ignore-scripts >/dev/null && npx next build >/dev/null"
   # Replace the contents, not the directory: the router bind-mounts $APP/site, and a renamed
@@ -169,53 +141,13 @@ umask 022
 # The old shared file held every secret; nothing reads it any more.
 rm -f "$APP/.env"
 
-# The Deploy workflow reads these lines from the SSM command output (ADR 0009):
-#   PREVIOUS_TAG  the release to roll back to
-#   API_COMMIT    the commit /api/health must report, read from the API image's revision label
-#   SWITCHING_TO  printed just before containers change: from here on a failure can leave the site
-#                 broken, so the workflow smoke checks (and rolls back) even if this script fails.
-# SSM keeps only the first 2500 characters of output, so keep stdout above this point quiet.
-# tag.previous changes only when the release changes: redeploying the same tag keeps the
-# rollback target instead of pointing it at the release that is running.
-current=$(cat "$APP/tag.current" 2>/dev/null || echo none)
-if [ -z "$ROLLBACK" ] && [ "$current" != "$TAG" ]; then echo "$current" > "$APP/tag.previous"; fi
-echo "PREVIOUS_TAG=$(cat "$APP/tag.previous" 2>/dev/null || echo none)"
-api_commit=$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
-  "$REGISTRY/feedwatch-api:$TAG" 2>/dev/null || true)
-case "$api_commit" in "" | "<no value>") api_commit=unknown ;; esac
-echo "API_COMMIT=$api_commit"
-echo "$TAG" > "$APP/tag.current"
-echo "SWITCHING_TO=$TAG"
-
 docker compose -f compose.aws.yaml up -d --remove-orphans
 # The Caddyfile is a bind mount, so apply any change to it without restarting the router.
 docker compose -f compose.aws.yaml exec -T router caddy reload --config /etc/caddy/Caddyfile >/dev/null
-
-# Keep the last 2 commit-tagged images per service to enable rollback; prune older ones.
-# Skipped in rollback mode: we just activated the previous image, don't remove it.
-prune_old_images() {
-  local name=$1
-  docker images --filter "reference=$REGISTRY/$name" --format "{{.Tag}}\t{{.CreatedAt}}" \
-    | grep -v '^latest' \
-    | sort -k2 -r \
-    | tail -n +3 \
-    | awk '{print $1}' \
-    | xargs -r -I{} docker rmi "$REGISTRY/$name:{}" >/dev/null 2>&1 || true
-}
-if [ -z "$ROLLBACK" ]; then
-  prune_old_images feedwatch-api
-  prune_old_images feedwatch-poller
-fi
 docker image prune -f >/dev/null
 # Host builds leave Docker build cache behind; unpruned it filled the 20 GB disk to 99% by
 # 2026-11-18. Keep 3 GB, enough for fast incremental builds.
 docker builder prune -f --keep-storage 3gb >/dev/null
-
-# Record deployment or rollback event in InfluxDB for Grafana (best-effort).
-event_type=$( [ -n "$ROLLBACK" ] && echo rollback || echo deploy )
-influx write --org feedwatch --bucket feedwatch --precision s \
-  "deployment,event=$event_type tag=\"$TAG\"" 2>/dev/null || true
-
 docker compose -f compose.aws.yaml ps --format '{{.Service}} {{.State}}'
 
 # Fail the deploy, so the Actions run shows it, while there's still room to act.

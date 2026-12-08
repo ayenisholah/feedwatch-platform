@@ -51,7 +51,6 @@ jobs:
           fi
 
       - name: Run feedwatch-deploy on the host
-        id: deploy
         run: |
           set -euo pipefail
           source="${GITHUB_REPOSITORY}@${SHA:0:7}"
@@ -68,47 +67,17 @@ jobs:
               --query 'CommandInvocations[0].Status' --output text)
             case "$status" in Pending | InProgress | Delayed | None) ;; *) break ;; esac
           done
-          output=$(aws ssm list-command-invocations --command-id "$cid" --details \
-            --query 'CommandInvocations[0].CommandPlugins[0].Output' --output text)
-          echo "$output"
+          aws ssm list-command-invocations --command-id "$cid" --details \
+            --query 'CommandInvocations[0].CommandPlugins[0].Output' --output text
           echo "Deploy finished: $status"
-          # Lines deploy.sh prints for this workflow (ADR 0009).
-          grab() { sed -n "s/^$1=//p" <<<"$output" | tail -1; }
-          prev=$(grab PREVIOUS_TAG)
-          api_commit=$(grab API_COMMIT)
-          switching=$(grab SWITCHING_TO)
-          {
-            echo "previous_tag=${prev:-none}"
-            echo "api_commit=${api_commit:-unknown}"
-            echo "switched=$([ -n "$switching" ] && echo true || echo false)"
-          } >> "$GITHUB_OUTPUT"
-          if [ "$status" != Success ] && [ -z "$switching" ]; then
-            echo "::error::Deploy failed before any container changed: the previous release is still running, nothing to roll back"
-          fi
           test "$status" = Success
 
       - name: Smoke check the live site
-        id: smoke
-        # Also after a failed deploy once containers started changing: the site may be broken and
-        # only this check can tell, so the rollback below depends on it running.
-        if: ${{ !cancelled() && steps.deploy.outputs.switched == 'true' }}
-        env:
-          # The API commit deploy.sh started, not $SHA: Deploy runs from four repos, and $SHA is
-          # the commit of whichever one triggered it.
-          EXPECTED: ${{ steps.deploy.outputs.api_commit }}
         run: |
           set -euo pipefail
           url=$(aws ssm get-parameter --name /feedwatch/site/url --query Parameter.Value --output text)
-          if [ "$EXPECTED" = unknown ]; then
-            echo "::warning::The API image has no revision label; checking status only"
-            want='"status":"ok"'
-          else
-            want="\"commit\":\"$EXPECTED\""
-          fi
-          for _ in $(seq 1 20); do
-            if body=$(curl -fsS -m 10 "$url/api/health") && \
-               grep -q '"status":"ok"' <<<"$body" && \
-               grep -qF "$want" <<<"$body"; then
+          for _ in $(seq 1 12); do
+            if body=$(curl -fsS -m 10 "$url/api/health") && grep -q '"status":"ok"' <<<"$body"; then
               echo "$url/api/health: $body"
               # Every page of the web client (FR-FW-7).
               for page in / /compare/ /incidents/ "/feed/?chain=ethereum&id=ETH"; do
@@ -120,50 +89,5 @@ jobs:
             fi
             sleep 10
           done
-          echo "::error::$url/api/health did not report ok with commit $EXPECTED within 200 s"
-          exit 1
-
-      - name: Roll back on smoke check failure
-        if: ${{ !cancelled() && steps.smoke.outcome == 'failure' }}
-        env:
-          PREV: ${{ steps.deploy.outputs.previous_tag }}
-        run: |
-          set -euo pipefail
-          prev="$PREV"
-          if [ -z "$prev" ] || [ "$prev" = "none" ]; then
-            echo "::error::No previous release tag recorded — cannot roll back automatically"
-            exit 1
-          fi
-          echo "Smoke check failed; rolling back to $prev"
-          cid=$(aws ssm send-command \
-            --document-name feedwatch-deploy \
-            --targets Key=tag:project,Values=feedwatch \
-            --parameters "{\"Tag\":[\"$prev\"]}" \
-            --comment "rollback to $prev from run $GITHUB_RUN_ID" \
-            --query Command.CommandId --output text)
-          status=Pending
-          for _ in $(seq 1 400); do
-            sleep 10
-            status=$(aws ssm list-command-invocations --command-id "$cid" \
-              --query 'CommandInvocations[0].Status' --output text)
-            case "$status" in Pending | InProgress | Delayed | None) ;; *) break ;; esac
-          done
-          output=$(aws ssm list-command-invocations --command-id "$cid" --details \
-            --query 'CommandInvocations[0].CommandPlugins[0].Output' --output text)
-          echo "$output"
-          echo "Rollback finished: $status"
-          test "$status" = Success
-          # Verify the rollback the same way as a deploy: ok, and the previous release's commit.
-          expected=$(sed -n 's/^API_COMMIT=//p' <<<"$output" | tail -1)
-          url=$(aws ssm get-parameter --name /feedwatch/site/url --query Parameter.Value --output text)
-          for _ in $(seq 1 20); do
-            if body=$(curl -fsS -m 10 "$url/api/health") && \
-               grep -q '"status":"ok"' <<<"$body" && \
-               { [ "${expected:-unknown}" = unknown ] || grep -qF "\"commit\":\"$expected\"" <<<"$body"; }; then
-              echo "Rolled back to $prev: $body"
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "::error::Rollback to $prev ran but $url/api/health did not report ok with commit ${expected:-unknown} within 200 s"
+          echo "::error::$url/api/health did not report ok within 2 minutes"
           exit 1

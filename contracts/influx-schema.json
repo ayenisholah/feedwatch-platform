@@ -1,6 +1,6 @@
 {
   "$comment": "Feedwatch InfluxDB contract. Prose and rules in docs/DATA_CONTRACT.md. Bump version on any change. Fields ending in ? may be absent.",
-  "version": 3,
+  "version": 2,
   "bucket": "feedwatch",
   "org": "feedwatch",
   "precision": "s",
@@ -54,15 +54,6 @@
         "duration_ms": "int",
         "feeds": "int",
         "failed_feeds": "int"
-      }
-    },
-    "deployment": {
-      "tags": ["event"],
-      "tagValues": {
-        "event": ["deploy", "rollback"]
-      },
-      "fields": {
-        "tag": "string"
       }
     }
   }
