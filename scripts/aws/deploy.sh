@@ -192,6 +192,8 @@ docker compose -f compose.aws.yaml up -d --remove-orphans
 docker compose -f compose.aws.yaml exec -T router caddy reload --config /etc/caddy/Caddyfile >/dev/null
 
 # Keep the last 2 commit-tagged images per service to enable rollback; prune older ones.
+# Never prune tag.current or tag.previous: a cached build (an unchanged poller) gives every
+# release the same CreatedAt, so the age sort falls back to tag order and could drop them.
 # Skipped in rollback mode: we just activated the previous image, don't remove it.
 prune_old_images() {
   local name=$1
@@ -200,6 +202,7 @@ prune_old_images() {
     | sort -k2 -r \
     | tail -n +3 \
     | awk '{print $1}' \
+    | grep -vxF -e "$(cat "$APP/tag.current" 2>/dev/null || echo none)" -e "$(cat "$APP/tag.previous" 2>/dev/null || echo none)" \
     | xargs -r -I{} docker rmi "$REGISTRY/$name:{}" >/dev/null 2>&1 || true
 }
 if [ -z "$ROLLBACK" ]; then
